@@ -1,0 +1,97 @@
+name: Build TailRemote Intel
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build-intel.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VERSION: '2.2.0'
+  ESBUILD_VERSION: '0.28.2'
+  ARCH: x86_64
+
+jobs:
+  build-intel:
+    runs-on: macos-15-intel
+    steps:
+      - name: Check out upstream v2.2.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: LewisOrton/tailremote
+          ref: v2.2.0
+
+      - name: Show runner
+        run: |
+          uname -m
+          sw_vers
+          xcodebuild -version
+          swiftc --version
+
+      - name: Set bundle version
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" macos/Packaging/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" macos/Packaging/Info.plist
+
+      - name: Install xz and pinned esbuild
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install xz
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/darwin-x64/bin/esbuild"
+          if [[ ! -x "$ESBUILD_BIN" ]]; then
+            ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
+          fi
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::esbuild binary not found"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::esbuild version $ACTUAL_VER != $ESBUILD_VERSION"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+
+      - name: Build mbedtls (x86_64)
+        run: ./tailrtc/scripts/build_mbedtls_min.sh
+
+      - name: Build TailRemote.app (x86_64, ad-hoc signed)
+        env:
+          SIGN_IDENTITY: '-'
+        run: ./macos/build.sh --release
+
+      - name: Verify architecture and signature
+        run: |
+          BIN="macos/.build/TailRemote.app/Contents/MacOS/TailRemote"
+          file "$BIN"
+          lipo -archs "$BIN" | grep -qx x86_64
+          codesign --verify --deep --strict macos/.build/TailRemote.app
+          otool -L "$BIN"
+
+      - name: Package zip and dmg
+        run: |
+          mkdir -p dist staging
+          cp -R macos/.build/TailRemote.app staging/
+          ditto -c -k --keepParent macos/.build/TailRemote.app "dist/TailRemote-${VERSION}-x86_64.zip"
+          hdiutil create -volname TailRemote -srcfolder staging -ov -format UDZO "dist/TailRemote-${VERSION}-x86_64.dmg"
+          cd dist && shasum -a 256 "TailRemote-${VERSION}-x86_64.zip" "TailRemote-${VERSION}-x86_64.dmg" > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -lh
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tailremote-intel
+          if-no-files-found: error
+          path: dist/*
+
+      - name: Publish release in this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="intel-v${VERSION}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "TailRemote ${VERSION} Intel (x86_64) unofficial build" \
+              --notes "Unofficial community Intel (x86_64) build of TailRemote v${VERSION} from upstream LewisOrton/tailremote tag v${VERSION}. Ad-hoc signed, not notarized. If hardware encoding fails on your Intel Mac, launch with TAILREMOTE_ALLOW_SW_ENCODER=1."
+          fi
