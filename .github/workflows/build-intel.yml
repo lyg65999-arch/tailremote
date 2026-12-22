@@ -5,26 +5,59 @@ on:
     paths:
       - '.github/workflows/build-intel.yml'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Upstream version to build, e.g. 2.4.0 (empty = latest upstream release)'
+        required: false
+        type: string
+  schedule:
+    # Daily 02:17 UTC = 10:17 Asia/Shanghai. Builds only if upstream
+    # latest release has no intel-v<version> release in this fork yet.
+    - cron: '17 2 * * *'
 
 permissions:
   contents: write
 
 env:
-  VERSION: '2.2.0'
-  ESBUILD_VERSION: '0.28.2'
   ARCH: x86_64
 
 jobs:
   build-intel:
     runs-on: macos-15-intel
     steps:
-      - name: Check out upstream v2.2.0
+      - name: Determine version to build
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+          else
+            TAG="$(gh api repos/LewisOrton/tailremote/releases/latest --jq .tag_name)"
+            VERSION="${TAG#v}"
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad version: $VERSION"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          SKIP=false
+          if [[ "$EVENT_NAME" == "schedule" ]] && gh release view "intel-v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "intel-v${VERSION} already released, nothing to do."
+            SKIP=true
+          fi
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+          echo "Building TailRemote v${VERSION} (event=$EVENT_NAME skip=$SKIP)"
+
+      - name: Check out upstream
+        if: steps.ver.outputs.skip != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: LewisOrton/tailremote
-          ref: v2.2.0
+          ref: v${{ steps.ver.outputs.version }}
 
       - name: Show runner
+        if: steps.ver.outputs.skip != 'true'
         run: |
           uname -m
           sw_vers
@@ -32,16 +65,21 @@ jobs:
           swiftc --version
 
       - name: Set bundle version
+        if: steps.ver.outputs.skip != 'true'
         run: |
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" macos/Packaging/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" macos/Packaging/Info.plist
 
       - name: Install xz and pinned esbuild
+        if: steps.ver.outputs.skip != 'true'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
           brew install xz
+          ESBUILD_VERSION="$(grep -E "ESBUILD_VERSION:" .github/workflows/release.yml | head -1 | sed -E "s/.*'([^']+)'.*/\1/")"
+          [[ -n "$ESBUILD_VERSION" ]] || ESBUILD_VERSION='0.28.2'
+          echo "ESBUILD_VERSION=$ESBUILD_VERSION" >> "$GITHUB_ENV"
           ESBUILD_DIR="$RUNNER_TEMP/esbuild"
           npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
           ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/darwin-x64/bin/esbuild"
@@ -54,14 +92,17 @@ jobs:
           echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
 
       - name: Build mbedtls (x86_64)
+        if: steps.ver.outputs.skip != 'true'
         run: ./tailrtc/scripts/build_mbedtls_min.sh
 
       - name: Build TailRemote.app (x86_64, ad-hoc signed)
+        if: steps.ver.outputs.skip != 'true'
         env:
           SIGN_IDENTITY: '-'
         run: ./macos/build.sh --release
 
       - name: Verify architecture and signature
+        if: steps.ver.outputs.skip != 'true'
         run: |
           BIN="macos/.build/TailRemote.app/Contents/MacOS/TailRemote"
           file "$BIN"
@@ -70,6 +111,7 @@ jobs:
           otool -L "$BIN"
 
       - name: Package zip and dmg
+        if: steps.ver.outputs.skip != 'true'
         run: |
           mkdir -p dist staging
           cp -R macos/.build/TailRemote.app staging/
@@ -78,12 +120,14 @@ jobs:
           cd dist && shasum -a 256 "TailRemote-${VERSION}-x86_64.zip" "TailRemote-${VERSION}-x86_64.dmg" > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -lh
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.ver.outputs.skip != 'true'
         with:
           name: tailremote-intel
           if-no-files-found: error
           path: dist/*
 
       - name: Publish release in this fork
+        if: steps.ver.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
